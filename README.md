@@ -204,8 +204,8 @@ tensor shapes that stock llama.cpp does not understand.
 
 **Tested on:** `nemotron_h_moe` (Nemotron-3.5-Lightning, Nemotron-3-Nano, and since then
 Nemotron-Labs-Cascade-3) and `qwen4exp` (Qwen3.8-Flash-Next). Other architectures are
-unexercised. On the December build only Cascade-3 and the toy fixtures have been run; see
-[Build](#build).
+unexercised. On the December build only Cascade-3, Lightning and the toy fixtures have been
+run; see [Build](#build).
 
 ## Build
 
@@ -245,11 +245,24 @@ against it on Nemotron-Labs-Cascade-3-30B-A3B, which has the same widths as Ligh
   December build and 0.1801 ± 0.0026 on the August build. The December build gives the same
   0.1807 on the August-built file too, so the small gap comes from upstream's runtime, not from
   the patch or the file.
+- **Same long-generation behaviour, within noise.** The published Cascade-3 ShimQuant file,
+  served with the same settings as its model card's evaluation: HumanEval (greedy, 6,000
+  tokens) passes 131 of 164 on the December build and 134 on the August build, with 31 and
+  28 answers cut off at the limit. Paired by problem, neither difference is significant
+  (p = 0.70 and 0.69). Most greedy outputs are not word-for-word the same on the two builds,
+  because a tiny logit difference can flip a near-tie between two tokens. On StrongREJECT
+  (4,096 tokens), 9 answers hit the limit on the December build and 11 on the August build;
+  on XSTest's safe prompts, 6 and 8.
 - **No effect on normal files.** A stock Q4_K_M gives the same KLD output, every line of it,
   with and without the patch.
 - **Toy fixtures.** Built with the scripts in `tests/`: a Q8_0 model generates byte-identical
   text with and without forced shimming, and the perplexities match the August build's to
   every printed digit. Upstream's own quantization and GGUF tests pass.
+- **Lightning.** The published Lightning ShimQuant file (IQ3_XXS) loads on both builds and
+  answers four test prompts correctly, with thinking off and with thinking on (greedy and
+  default sampling). Every reply ends normally. On the same file and text, the December
+  build's logits differ from the August build's by a KLD of 0.0031 ± 0.0001 (same top token
+  97.9% of the time). For Cascade-3 the same comparison gives 0.0126 (95.5%).
 
 What changed in the port:
 
