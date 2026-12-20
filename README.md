@@ -11,9 +11,19 @@ with *less* measured divergence from its own Q8 reference than the 4.70-bit file
 This is a research prototype. Read the [limitations](#limitations) before you get excited;
 one of them is a model where the technique loses.
 
+**Updated 2026-12-19:** `shimquant.patch` now applies to llama.cpp
+[`1e74fb8`](https://github.com/ggml-org/llama.cpp/commit/1e74fb875eed5e6f99507beaf1b2b3912c804268)
+(December 2026). The August patch, against `e70802a`, is kept as `shimquant-e70802a.patch`.
+GGUFs made with either one load in both. What changed and how the port was checked is under
+[Build](#build).
+
 **Want the file rather than the patch?** The tuned build described below is published at
 [BoldingBuilds/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-ShimQuant-GGUF](https://huggingface.co/BoldingBuilds/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-ShimQuant-GGUF).
-You still need this patch to load it.
+Shimmed builds of two more models are at
+[BoldingBuilds/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Uncensored-ShimQuant-GGUF](https://huggingface.co/BoldingBuilds/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Uncensored-ShimQuant-GGUF)
+and
+[BoldingBuilds/Nemotron-Labs-Cascade-3-30B-A3B-Abliterated-ShimQuant-GGUF](https://huggingface.co/BoldingBuilds/Nemotron-Labs-Cascade-3-30B-A3B-Abliterated-ShimQuant-GGUF).
+You still need this patch to load any of them.
 
 ## The problem
 
@@ -49,8 +59,11 @@ equivalent to the unshimmed model apart from quantization error.
 Shimming is automatic for 256-block target types. `--pad-quant-force` widens eligible tensors
 even when the target type doesn't require it, which is only useful for experiments.
 
-540 lines across nine files, on top of upstream
-[`e70802a01f`](https://github.com/ggml-org/llama.cpp/commit/e70802a01f03f0ed31a26338a5664796f3824371).
+530 lines across eight files, on top of upstream
+[`1e74fb8`](https://github.com/ggml-org/llama.cpp/commit/1e74fb875eed5e6f99507beaf1b2b3912c804268).
+The original 540-line, nine-file version against
+[`e70802a01f`](https://github.com/ggml-org/llama.cpp/commit/e70802a01f03f0ed31a26338a5664796f3824371)
+is `shimquant-e70802a.patch`.
 
 ## Results
 
@@ -81,9 +94,9 @@ on HumanEval** (164 problems, greedy, executed tests, 6000-token cap) on an RTX 
 **91.5%** again on a 16 GB RTX 5080, a card the stock file does not fit on at any label. An
 earlier 50-problem run on the 5080 read 94.0%; the full 164-problem figure supersedes it.
 
-### Speed: shimmed builds are slower, and by how much on GPU is still being measured
+### Speed: shimmed builds are slower
 
-### On GPU: about 7%
+#### On GPU: about 7%
 
 Isolated properly — same model, same quant type, same build, `--pure` on both sides so
 `llama-quantize`'s internal type overrides cannot promote a tensor on one side only. The only
@@ -104,7 +117,7 @@ parameters, and the graph runs `ggml_pad` on activations at each shimmed matmul.
 **On a model with 256-divisible widths nothing shims, so the path never engages and the cost
 is zero.** This is a tax on affected models only.
 
-### On CPU there is a much larger number, and it is measuring something else
+#### On CPU there is a much larger number, and it is measuring something else
 
 `PADQUANT_V1.md` records stock IQ4_NL at 87.27 s/pass against shimmed IQ2_M at 196.11, with
 15% worse perplexity. That comparison changes the quant type *and* the shimming at the same
@@ -189,28 +202,69 @@ was partly *protecting* it. Removing a constraint is not the same as improving a
 **Files built with this patch only load with this patch.** A shimmed GGUF carries metadata and
 tensor shapes that stock llama.cpp does not understand.
 
-**Tested on:** `nemotron_h_moe` (Nemotron-3.5-Lightning, Nemotron-3-Nano) and `qwen4exp`
-(Qwen3.8-Flash-Next). Other architectures are unexercised.
+**Tested on:** `nemotron_h_moe` (Nemotron-3.5-Lightning, Nemotron-3-Nano, and since then
+Nemotron-Labs-Cascade-3) and `qwen4exp` (Qwen3.8-Flash-Next). Other architectures are
+unexercised. On the December build only Cascade-3 and the toy fixtures have been run; see
+[Build](#build).
 
 ## Build
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp
 cd llama.cpp
-git checkout e70802a01f03f0ed31a26338a5664796f3824371
+git checkout 1e74fb875eed5e6f99507beaf1b2b3912c804268
 git apply /path/to/shimquant.patch
 cmake -B build -DGGML_CUDA=ON
 cmake --build build -j
 ```
 
-The base commit is pinned because **every number in this README was measured on a build of
-it**. As of 2026-08-28 the patch also applies cleanly to upstream `master`
-(`50f068fff`), verified with `git apply --check`, so you can skip the `git checkout` if you
-prefer to be current — but then you are running a build I have not measured.
+The base commit is pinned because the patch edits code upstream changes often; it has been
+checked against this commit only. To reproduce the numbers above exactly, use the build they
+were measured on instead: `git checkout e70802a01f03f0ed31a26338a5664796f3824371` and
+`git apply shimquant-e70802a.patch`.
 
 Then quantize as usual. Shimming engages automatically whenever a target type needs 256-blocks
 and the tensor width doesn't provide it; the log prints
 `PadQuant will widen <tensor> from N to M columns` for each one.
+
+### The December port, and how it was checked
+
+**Every number above was measured on the August build.** The port to `1e74fb8` was checked
+against it on Nemotron-Labs-Cascade-3-30B-A3B, which has the same widths as Lightning
+(hidden 2688, experts 1856 and 3712), quantized with the tuned recipe above:
+
+- **Same weights.** All 401 tensors come out with the same type, shape and bytes as the
+  August build's (compared tensor by tensor with SHA-1), and the same 133 tensors are shimmed.
+- **The file is 6,976 bytes larger anyway.** Upstream now writes four dimensions for every
+  tensor ([70c67e1](https://github.com/ggml-org/llama.cpp/commit/70c67e1cf2c381fafb77da05208ac8e37e3c3561))
+  and stores the imatrix file name without its folder
+  ([71a6a11](https://github.com/ggml-org/llama.cpp/commit/71a6a114bca2f0901cb88da36eca8d4720e22ec5)).
+  Neither touches the weights, but a rebuild on this base will not match an August file's size
+  or SHA256. Compare tensors, not files.
+- **Same quality, within noise.** KLD against the stock Q8_0 logits is 0.1807 ± 0.0026 on the
+  December build and 0.1801 ± 0.0026 on the August build. The December build gives the same
+  0.1807 on the August-built file too, so the small gap comes from upstream's runtime, not from
+  the patch or the file.
+- **No effect on normal files.** A stock Q4_K_M gives the same KLD output, every line of it,
+  with and without the patch.
+- **Toy fixtures.** Built with the scripts in `tests/`: a Q8_0 model generates byte-identical
+  text with and without forced shimming, and the perplexities match the August build's to
+  every printed digit. Upstream's own quantization and GGUF tests pass.
+
+What changed in the port:
+
+- `src/models/nemotron-h.cpp` is no longer patched. Upstream now sends those projections
+  through `build_lora_mm`, which is where the shimming happens.
+- Upstream now applies a Hadamard transform to the input of some weights. Shimming happens
+  after it.
+- Upstream added `--target-bpw` and `--target-size`. They choose types after the point where
+  shimming is decided, so shimming is off in that mode and the quantizer behaves like stock.
+
+Not yet run on the December build: speed, upstream's MoE expert cache, LoRA adapters on a
+shimmed weight, a weight that is both Hadamard-transformed and shimmed, and `qwen4exp`.
+Upstream's draft models that read the main model's weights (Gemma4Assistant, DFlash) do not
+see the shim metadata. From reading the code, with a shimmed main model they should stop at
+a shape assertion rather than give wrong output; that has not been run.
 
 ## Tests
 

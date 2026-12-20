@@ -1,8 +1,8 @@
 diff --git a/include/llama.h b/include/llama.h
-index 49a758db2..31e163899 100644
+index a827f525..8e666bc1 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -441,6 +441,7 @@ extern "C" {
+@@ -468,6 +468,7 @@ extern "C" {
          bool pure;                                                  // quantize all tensors to the default type
          bool keep_split;                                            // quantize to the same number of shards
          bool dry_run;                                               // calculate and show the final quantization size without performing quantization
@@ -11,10 +11,10 @@ index 49a758db2..31e163899 100644
          const struct llama_model_kv_override * kv_overrides;        // pointer to kv overrides
          const struct llama_model_tensor_override * tt_overrides;    // pointer to tensor overrides
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 8fca8e1bc..f43011dbe 100644
+index f4051ca4..f02a618e 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1489,6 +1489,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -1815,6 +1815,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      samplers         (params.samplers),
      cb_func          (params.cb),
      res              (params.res),
@@ -22,8 +22,8 @@ index 8fca8e1bc..f43011dbe 100644
      ctx0             (res->get_ctx()),
      gf               (res->get_gf()) {
          res->set_params(params);
-@@ -1508,11 +1509,34 @@ ggml_tensor * llm_graph_context::build_cvec(
-     return cvec->apply_to(ctx0, cur, il);
+@@ -1901,6 +1902,29 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
+     return rp.n_rot > 0 && rp.n_offs > 0 ? ggml_rope_set_offset(res, rp.n_offs) : res;
  }
  
 +ggml_tensor * llm_graph_context::build_pad_quant_input(
@@ -49,45 +49,35 @@ index 8fca8e1bc..f43011dbe 100644
 +    return ggml_pad(ctx0, cur, (int) (w->ne[0] - orig_ne0), 0, 0, 0);
 +}
 +
- ggml_tensor * llm_graph_context::build_lora_mm(
+ ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
+     ggml_tensor * s = w_scales ? w_scales->get(w) : nullptr;
+     // weights shared from the target model
+@@ -1923,7 +1947,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
            ggml_tensor * w,
-           ggml_tensor * cur,
-           ggml_tensor * w_s) const {
--    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
-+    ggml_tensor * res = ggml_mul_mat(ctx0, w, build_pad_quant_input(w, cur));
+           ggml_tensor * cur) const {
+     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+-    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
++    // a PadQuant weight is stored wider than its input, so the (transformed) input is zero-padded to match
++    ggml_tensor * cur_mm = build_pad_quant_input(w, build_hadamard_input(w, cur));
+     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
  
-     if (w_s) {
-         res = ggml_mul(ctx0, res, w_s);
-@@ -1544,7 +1568,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
-           ggml_tensor * cur, // ggml_tensor * b
-           ggml_tensor * ids,
-           ggml_tensor * w_s) const {
--    ggml_tensor * res = ggml_mul_mat_id(ctx0, w, cur, ids);
-+    ggml_tensor * res = ggml_mul_mat_id(ctx0, w, build_pad_quant_input(w, cur), ids);
- 
-     if (w_s) {
-         const int64_t n_expert = w_s->ne[0];
-@@ -3594,13 +3618,13 @@ void llm_graph_context::build_dense_out(
-     GGML_ASSERT(cur != nullptr && "missing t_embd_pooled/t_embd");
- 
-     if (dense_2) {
--        cur = ggml_mul_mat(ctx0, dense_2, cur);
-+        cur = ggml_mul_mat(ctx0, dense_2, build_pad_quant_input(dense_2, cur));
-     }
-     if (dense_2_b) {
-         cur = ggml_add(ctx0, cur, dense_2_b);
-     }
-     if (dense_3) {
--        cur = ggml_mul_mat(ctx0, dense_3, cur);
-+        cur = ggml_mul_mat(ctx0, dense_3, build_pad_quant_input(dense_3, cur));
-     }
-     cb(cur, "result_embd_pooled", -1);
-     res->t_embd_pooled = cur;
+     if (w->type == GGML_TYPE_NVFP4) {
+@@ -2008,8 +2033,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+                   int   il) const {
+     ggml_tensor * w_s = get_weight_scale(w);
+     ggml_tensor * x_s = get_input_scale(w);
+-    // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+-    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
++    // as in build_lora_mm: the folded weight reads the transformed (and PadQuant-padded) input, the LoRA delta reads `cur`
++    ggml_tensor * cur_mm = build_pad_quant_input(w, build_hadamard_input(w, cur));
+     // the experts in the MoE cache are selected by their slots
+     ggml_tensor * res = slots == nullptr ?
+         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index b388e028c..b299a6660 100644
+index b830d505..82d3b456 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -11,6 +11,7 @@
+@@ -12,6 +12,7 @@
  #include <set>
  #include <functional>
  #include <map>
@@ -95,7 +85,7 @@ index b388e028c..b299a6660 100644
  
  struct ggml_cgraph;
  struct ggml_context;
-@@ -809,6 +810,8 @@ struct llm_graph_params {
+@@ -934,6 +935,8 @@ struct llm_graph_params {
  
      llm_graph_result * res;
  
@@ -104,7 +94,7 @@ index b388e028c..b299a6660 100644
      // return true if the "other" params would result in a graph with the same topology as with the current params
      //   having the same topology allows us to reuse the graph in some cases
      bool allow_reuse(const llm_graph_params & other) const {
-@@ -1032,6 +1035,8 @@ struct llm_graph_context {
+@@ -1196,6 +1199,8 @@ struct llm_graph_context {
  
      llm_graph_result * res;
  
@@ -113,22 +103,23 @@ index b388e028c..b299a6660 100644
      ggml_context * ctx0 = nullptr;
      ggml_cgraph  * gf   = nullptr;
  
-@@ -1048,6 +1053,10 @@ struct llm_graph_context {
-              ggml_tensor * cur,
-                      int   il) const;
+@@ -1231,6 +1236,11 @@ struct llm_graph_context {
+     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
+     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
  
++    // zero-pad the activation of a PadQuant weight (stored wider than its logical input) to the stored width
 +    ggml_tensor * build_pad_quant_input(
 +              ggml_tensor * w,
 +              ggml_tensor * cur) const;
 +
-     // do mat_mul, while optionally apply lora and per-tensor scale
+     // do mat_mul, while optionally apply lora and the weight scale
      ggml_tensor * build_lora_mm(
                ggml_tensor * w,
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index d9241022c..080ca4aeb 100644
+index 43d001b4..4bfbeede 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -886,7 +886,34 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
+@@ -988,7 +988,34 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
  
      bool is_ok = true;
  
@@ -164,7 +155,7 @@ index d9241022c..080ca4aeb 100644
          // check total number of elements only
          const int64_t ncur = ggml_nelements(cur);
          int64_t nexp = 1;
-@@ -1300,7 +1327,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1510,7 +1537,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      }
  
      ggml_tensor t_meta = *cur;
@@ -178,10 +169,10 @@ index d9241022c..080ca4aeb 100644
              t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
              if (dim == 0) {
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index fc83658dd..1efed30f5 100644
+index 74a1036b..8296cccf 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -1195,6 +1195,8 @@ void llama_model_base::load_stats(llama_model_loader & ml) {
+@@ -1597,6 +1597,8 @@ void llama_model_base::load_stats(llama_model_loader & ml) {
  
  void llama_model_base::load_hparams(llama_model_loader & ml) {
      const gguf_context * ctx = ml.metadata;
@@ -190,7 +181,7 @@ index fc83658dd..1efed30f5 100644
  
      // get metadata as string
      for (int i = 0; i < gguf_get_n_kv(ctx); i++) {
-@@ -1205,6 +1207,14 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+@@ -1621,6 +1623,14 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
          const char * name = gguf_get_key(ctx, i);
          const std::string value = gguf_kv_to_str(ctx, i);
          gguf_kv.emplace(name, value);
@@ -204,8 +195,8 @@ index fc83658dd..1efed30f5 100644
 +        }
      }
  
-     // get general kv
-@@ -2650,7 +2660,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+     load_hparams_hadamard(ml);
+@@ -3249,7 +3259,9 @@ llama_model::memory_layers llama_model::get_memory_layers_trunk() const {
  }
  
  ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
@@ -217,12 +208,12 @@ index fc83658dd..1efed30f5 100644
      // add on pooling layer
      llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 0d7352ac5..1c39151b8 100644
+index 650e71d2..a797dfa6 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -694,6 +694,9 @@ struct llama_model {
-     // gguf metadata
-     std::unordered_map<std::string, std::string> gguf_kv;
+@@ -999,6 +999,9 @@ struct llama_model {
+     // the gguf metadata string arrays kept after load, see load_hparams()
+     std::unordered_map<std::string, std::vector<std::string>> gguf_kv_arr;
  
 +    // PadQuant tensors keyed by GGUF tensor name; value is the unpadded activation width.
 +    std::unordered_map<std::string, int64_t> pad_orig_ne0;
@@ -231,10 +222,10 @@ index 0d7352ac5..1c39151b8 100644
      std::vector<llama_device> devices;
  
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index c414caa17..32d90f5e3 100644
+index 8359f75d..56a5c13f 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
-@@ -207,8 +207,57 @@ struct tensor_metadata {
+@@ -224,8 +224,57 @@ struct tensor_metadata {
      std::string     remapped_imatrix_name;
      bool            allows_quantization;
      bool            requires_imatrix;
@@ -247,7 +238,7 @@ index c414caa17..32d90f5e3 100644
 +    const std::string & name = tm.name;
 +
 +    // V1 is matrix multiplication only. In particular, never widen embedding or lookup tables.
-+    if (tm.category == tensor_category::TOKEN_EMBD ||
++    if (tm.category == TENSOR_CATEGORY_TOKEN_EMBD ||
 +        name.find("token_embd")           != std::string::npos ||
 +        name.find("embed_tokens")         != std::string::npos ||
 +        name.find("compressor_ape")       != std::string::npos ||
@@ -261,7 +252,7 @@ index c414caa17..32d90f5e3 100644
 +        return false;
 +    }
 +
-+    if (tm.category != tensor_category::OTHER) {
++    if (tm.category != TENSOR_CATEGORY_OTHER) {
 +        return true;
 +    }
 +
@@ -289,23 +280,23 @@ index c414caa17..32d90f5e3 100644
 +    return projection_name && !elementwise_name;
 +}
 +
- //
  // dequantization
- //
-@@ -680,7 +729,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type
- }
+ static void llama_tensor_dequantize_impl(ggml_type type,
+     const void * data,
+@@ -802,7 +851,8 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
+     const llama_model_quantize_params * params,
+     const ggml_tensor * tensor,
+     const ggml_type default_type,
+-    const tensor_metadata & tm
++    const tensor_metadata & tm,
++    const bool allow_padding
+ ) {
+     if (params->target_bpw != -1.0f || params->target_size != -1) { return tensor->type; }
+     if (!tensor_allows_quantization(params, qs.model.arch, tensor)) { return tensor->type; }
+@@ -831,7 +881,11 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
+         if (!manual && !params->pure) { new_type = llama_tensor_get_type_impl(qs, new_type, tensor, params->ftype, tm.category); }
  
- // outer wrapper: determine the ggml_type that this tensor should be quantized to
--static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_model_quantize_params * params, const ggml_tensor * tensor, ggml_type default_type, const tensor_metadata & tm) {
-+static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_model_quantize_params * params, const ggml_tensor * tensor, ggml_type default_type, const tensor_metadata & tm, bool allow_padding) {
-     if (!tensor_allows_quantization(params, qs.model.arch, tensor)) {
-         return tensor->type;
-     }
-@@ -731,8 +780,11 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_mod
-             new_type = llama_tensor_get_type_impl(qs, new_type, tensor, params->ftype, tm.category);
-         }
- 
--        // incompatible tensor shapes are handled here - fallback to a compatible type
+         // if incompatible tensor shape, fallback to a compatible type
 -        new_type = tensor_type_fallback(qs, tensor, new_type);
 +        // PadQuant handles eligible 256-block rows before quantization; all other shapes keep the stock fallback.
 +        const bool pad_instead = allow_padding && tensor->ne[0] % 256 != 0 && ggml_blck_size(new_type) == 256;
@@ -315,22 +306,38 @@ index c414caa17..32d90f5e3 100644
      }
  
      return new_type;
-@@ -1063,16 +1115,42 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
-         if (!ctx_outs[i_split]) {
-             ctx_outs[i_split].reset(gguf_init_empty());
-         }
+@@ -3580,6 +3634,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+     // flag for --dry-run
+     bool will_require_imatrix = false;
+ 
++    // PadQuant decides tensor widths here, before the output header is laid out. The --target-bpw/--target-size
++    // path chooses types later, so it keeps the stock shape fallback instead.
++    const bool pad_quant_bpw_mode = params->target_bpw != -1.0f || params->target_size != -1;
++    if (pad_quant_bpw_mode && params->pad_quant_force) {
++        LLAMA_LOG_WARN("%s: --pad-quant-force is ignored with --target-bpw/--target-size\n", __func__);
++    }
++
+     // preliminary iteration over all weights
+     for (size_t i = 0; i < tensors.size(); ++i) {
+         const auto * it = tensors[i];
+@@ -3587,11 +3648,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+ 
+         uint16_t i_split = params->keep_split ? it->idx : 0;
+         if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
 -        gguf_add_tensor(ctx_outs[i_split].get(), tensor);
  
          metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
-+        metadata[i].pad_quant_eligible = metadata[i].allows_quantization && tensor_allows_pad_quant(metadata[i]);
-+        metadata[i].pad_orig_ne0 = 0;
-+        metadata[i].pad_ne0 = tensor->ne[0];
++        metadata[i].pad_quant_eligible  = metadata[i].allows_quantization && !pad_quant_bpw_mode && tensor_allows_pad_quant(metadata[i]);
++        metadata[i].pad_orig_ne0        = 0;
++        metadata[i].pad_ne0             = tensor->ne[0];
  
-         if (metadata[i].allows_quantization) {
--            metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]);
-+            metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i], metadata[i].pad_quant_eligible);
-         } else {
-             metadata[i].target_type = tensor->type;
+-        if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
++        if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i], metadata[i].pad_quant_eligible); }
+         else { metadata[i].target_type = tensor->type; }
+ 
+         if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
+@@ -3605,6 +3668,30 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+                 metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type)));
          }
  
 +        const bool needs_256 = ggml_blck_size(metadata[i].target_type) == 256;
@@ -359,8 +366,8 @@ index c414caa17..32d90f5e3 100644
 +
          metadata[i].requires_imatrix = tensor_requires_imatrix(tensor->name, metadata[i].target_type, ftype);
  
-         if (params->imatrix) {
-@@ -1110,6 +1188,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+         if (params->imatrix) { metadata[i].remapped_imatrix_name = remap_imatrix(tensor->name, mapped); }
+@@ -3656,6 +3743,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
      std::vector<no_init<uint8_t>> read_data;
      std::vector<no_init<uint8_t>> work;
      std::vector<no_init<float>> f32_conv_buf;
@@ -368,11 +375,12 @@ index c414caa17..32d90f5e3 100644
  
      const size_t max_buf_size = params->max_buf_size ? params->max_buf_size : LLAMA_QUANT_MAX_BUF_SIZE;
  
-@@ -1182,14 +1261,14 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+@@ -3811,14 +3899,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+         const ggml_type new_type = tm.target_type;
  
-         // If we've decided to quantize to the same type the tensor is already
-         // in then there's nothing to do.
+         // If we've decided to quantize to the same type the tensor is already in then there's nothing to do.
 -        bool quantize = cur_type != new_type;
++        // A PadQuant tensor is always rewritten, since its stored rows are wider than the source rows.
 +        bool quantize = cur_type != new_type || tm.pad_orig_ne0 > 0;
  
          size_t new_size;
@@ -382,24 +390,26 @@ index c414caa17..32d90f5e3 100644
              if (quantize) {
 -                new_size = ggml_nrows(tensor) * ggml_row_size(new_type, tensor->ne[0]);
 +                new_size = ggml_nrows(tensor) * ggml_row_size(new_type, tm.pad_ne0);
-                 LLAMA_LOG_INFO("size = %8.2f MiB -> %8.2f MiB (%s)\n",
-                                tensor_size/1024.0/1024.0,
-                                new_size/1024.0/1024.0,
-@@ -1220,6 +1299,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+                 LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB (%s)\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0, ggml_type_name(new_type));
+                 if (!will_require_imatrix && tm.requires_imatrix) { will_require_imatrix = true; }
+             } else {
+@@ -3843,6 +3932,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                  }
              } else {
                  const float * imatrix = nullptr;
 +                std::vector<float> padded_imatrix;
-                 if (imatrix_data) {
-                     auto it = imatrix_data->find(tm.remapped_imatrix_name);
-                     if (it == imatrix_data->end()) {
-@@ -1227,6 +1307,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+                 if (values_data) {
+                     auto it = values_data->find(tm.remapped_imatrix_name);
+                     if (it == values_data->end()) {
+@@ -3850,6 +3940,17 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                      } else {
-                         if (it->second.size() == (size_t)tensor->ne[0]*tensor->ne[2]) {
+                         if (it->second.size() == (size_t)tensor->ne[0]*tensor->ne[2]*tensor->ne[3]) {
                              imatrix = it->second.data();
 +                            if (tm.pad_orig_ne0 > 0) {
-+                                padded_imatrix.assign((size_t) tm.pad_ne0 * tensor->ne[2], 0.0f);
-+                                for (int64_t i03 = 0; i03 < tensor->ne[2]; ++i03) {
++                                // each expert's importance row moves to the padded stride; the new columns get zero weight
++                                const int64_t n_mat = tensor->ne[2]*tensor->ne[3];
++                                padded_imatrix.assign((size_t) tm.pad_ne0 * n_mat, 0.0f);
++                                for (int64_t i03 = 0; i03 < n_mat; ++i03) {
 +                                    std::memcpy(padded_imatrix.data() + i03 * tm.pad_ne0,
 +                                                it->second.data() + i03 * tm.pad_orig_ne0,
 +                                                (size_t) tm.pad_orig_ne0 * sizeof(float));
@@ -408,15 +418,17 @@ index c414caa17..32d90f5e3 100644
 +                            }
                          } else {
                              LLAMA_LOG_INFO("\n====== %s: imatrix size %d is different from tensor size %d for %s\n", __func__,
-                                     int(it->second.size()), int(tensor->ne[0]*tensor->ne[2]), tensor->name);
-@@ -1257,14 +1346,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
-                 LLAMA_LOG_INFO("converting to %s .. ", ggml_type_name(new_type));
+                                     (int)it->second.size(), (int)tensor->ne[0] * (int)tensor->ne[2] * (int)tensor->ne[3], tensor->name);
+@@ -3880,15 +3981,19 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+                 LLAMA_LOG_INFO("converting to %7s ", ggml_type_name(new_type));
                  fflush(stdout);
  
 -                const int64_t n_per_row = tensor->ne[0];
++                // with PadQuant the source rows are src_n_per_row wide and the stored rows n_per_row (a multiple of 256)
 +                const int64_t src_n_per_row = tensor->ne[0];
 +                const int64_t n_per_row = tm.pad_ne0;
-                 const int64_t nrows = tensor->ne[1];
+                 const int64_t nrows_per_expert = tensor->ne[1];
+                 const int64_t nrows_total = ggml_nrows(tensor);
  
 -                const size_t row_size_src = ggml_row_size(tensor->type, n_per_row);
 +                const size_t row_size_src = ggml_row_size(tensor->type, src_n_per_row);
@@ -424,102 +436,80 @@ index c414caa17..32d90f5e3 100644
  
                  // process the rows in slabs, so that the buffers stay below max_buf_size
 -                const size_t bytes_per_row = row_size_src + row_size_dst + (tensor->type == GGML_TYPE_F32 ? 0 : n_per_row*sizeof(float));
-+                const size_t bytes_per_row = row_size_src + row_size_dst + n_per_row*sizeof(float);
-                 const int64_t nrows_slab = std::max<int64_t>(1, std::min<int64_t>(nrows, max_buf_size/bytes_per_row));
++                const size_t bytes_per_row = row_size_src + row_size_dst
++                    + (tensor->type == GGML_TYPE_F32 ? 0 : src_n_per_row*sizeof(float))
++                    + (tm.pad_orig_ne0 > 0 ? n_per_row*sizeof(float) : 0);
+                 const int64_t nrows_slab = std::max<int64_t>(1, std::min<int64_t>(nrows_total, max_buf_size/bytes_per_row));
  
-                 static const int64_t min_chunk_size = 32 * 512;
-@@ -1277,6 +1367,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+                 static constexpr int64_t min_chunk_size = 32 * 512;
+@@ -3898,6 +4003,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+                 new_size = 0;
+                 for (int64_t ir = 0; ir < nrows_total; ir += nrows_slab) {
+                     const int64_t nrows_cur = std::min(nrows_slab, nrows_total - ir);
++                    const int64_t src_nelements_cur = nrows_cur * src_n_per_row;
+                     const int64_t nelements_cur = nrows_cur * n_per_row;
  
-                     for (int64_t ir = 0; ir < nrows; ir += nrows_slab) {
-                         const int64_t nrows_cur = std::min(nrows_slab, nrows - ir);
-+                        const int64_t src_nelements_cur = nrows_cur * src_n_per_row;
-                         const int64_t nelements_cur = nrows_cur * n_per_row;
- 
-                         const void * src = load_range((i03*nrows + ir)*row_size_src, nrows_cur*row_size_src);
-@@ -1285,13 +1376,26 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
-                         if (tensor->type == GGML_TYPE_F32) {
-                             f32_data = (const float *) src;
-                         } else {
--                            if (f32_conv_buf.size() < (size_t) nelements_cur) {
--                                f32_conv_buf.resize(nelements_cur);
-+                            if (f32_conv_buf.size() < (size_t) src_nelements_cur) {
-+                                f32_conv_buf.resize(src_nelements_cur);
-                             }
--                            llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
-+                            llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, src_nelements_cur, nthread);
-                             f32_data = (const float *) f32_conv_buf.data();
+                     const void * src = load_range(ir*row_size_src, nrows_cur*row_size_src);
+@@ -3906,13 +4012,27 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+                     if (tensor->type == GGML_TYPE_F32) {
+                         f32_data = (const float *) src;
+                     } else {
+-                        if (f32_conv_buf.size() < (size_t) nelements_cur) {
+-                            f32_conv_buf.resize(nelements_cur);
++                        if (f32_conv_buf.size() < (size_t) src_nelements_cur) {
++                            f32_conv_buf.resize(src_nelements_cur);
                          }
+-                        llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
++                        llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, src_nelements_cur, nthread);
+                         f32_data = (const float *) f32_conv_buf.data();
+                     }
  
-+                        if (tm.pad_orig_ne0 > 0) {
-+                            if (f32_pad_buf.size() < (size_t) nelements_cur) {
-+                                f32_pad_buf.resize(nelements_cur);
-+                            }
-+                            std::fill_n((float *) f32_pad_buf.data(), nelements_cur, 0.0f);
-+                            for (int64_t row = 0; row < nrows_cur; ++row) {
-+                                std::memcpy((float *) f32_pad_buf.data() + row * n_per_row,
-+                                            f32_data + row * src_n_per_row,
-+                                            (size_t) src_n_per_row * sizeof(float));
-+                            }
-+                            f32_data = (const float *) f32_pad_buf.data();
++                    if (tm.pad_orig_ne0 > 0) {
++                        // copy each source row into a zero-filled row of the padded width
++                        if (f32_pad_buf.size() < (size_t) nelements_cur) {
++                            f32_pad_buf.resize(nelements_cur);
 +                        }
++                        std::fill_n((float *) f32_pad_buf.data(), nelements_cur, 0.0f);
++                        for (int64_t row = 0; row < nrows_cur; ++row) {
++                            std::memcpy((float *) f32_pad_buf.data() + row * n_per_row,
++                                        f32_data + row * src_n_per_row,
++                                        (size_t) src_n_per_row * sizeof(float));
++                        }
++                        f32_data = (const float *) f32_pad_buf.data();
++                    }
 +
-                         if (work.size() < nrows_cur*row_size_dst) {
-                             work.resize(nrows_cur*row_size_dst);
-                         }
-@@ -1358,6 +1462,7 @@ llama_model_quantize_params llama_model_quantize_default_params() {
+                     if (work.size() < nrows_cur*row_size_dst) {
+                         work.resize(nrows_cur*row_size_dst);
+                     }
+@@ -3969,6 +4089,7 @@ llama_model_quantize_params llama_model_quantize_default_params() {
          /*.pure                        =*/ false,
          /*.keep_split                  =*/ false,
          /*.dry_run                     =*/ false,
 +        /*.pad_quant_force             =*/ false,
          /*.imatrix                     =*/ nullptr,
          /*.kv_overrides                =*/ nullptr,
-         /*.tensor_type                 =*/ nullptr,
-@@ -1465,6 +1570,6 @@ void llama_quant_compute_types(
+         /*.tt_overrides                =*/ nullptr,
+@@ -4075,5 +4196,5 @@ void llama_quant_compute_types(
+     const ggml_type default_type = llama_ftype_get_default_type(ftype);
  
      // compute types
-     for (size_t i = 0; i < n_tensors; i++) {
--        result_types[i] = llama_tensor_get_type(*qs, &local_params, tensors[i], default_type, metadata[i]);
-+        result_types[i] = llama_tensor_get_type(*qs, &local_params, tensors[i], default_type, metadata[i], false);
-     }
+-    for (size_t i = 0; i < n_tensors; i++) { result_types[i] = llama_tensor_get_type(*qs, &local_params, tensors[i], default_type, metadata[i]); }
++    for (size_t i = 0; i < n_tensors; i++) { result_types[i] = llama_tensor_get_type(*qs, &local_params, tensors[i], default_type, metadata[i], false); }
  }
-diff --git a/src/models/nemotron-h.cpp b/src/models/nemotron-h.cpp
-index f02674c64..e9d26132c 100644
---- a/src/models/nemotron-h.cpp
-+++ b/src/models/nemotron-h.cpp
-@@ -271,7 +271,8 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur,
-         ggml_tensor * inp_latent = cur;
- 
-         if (model.layers[il].ffn_latent_down) {
--            inp_latent = ggml_mul_mat(ctx0, model.layers[il].ffn_latent_down, cur);
-+            inp_latent = ggml_mul_mat(ctx0, model.layers[il].ffn_latent_down,
-+                    build_pad_quant_input(model.layers[il].ffn_latent_down, cur));
-         }
- 
-         ggml_tensor * router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
-@@ -296,7 +297,8 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur,
-         cb(moe_out, "ffn_moe_out", il);
- 
-         if (model.layers[il].ffn_latent_up) {
--            moe_out = ggml_mul_mat(ctx0, model.layers[il].ffn_latent_up, moe_out);
-+            moe_out = ggml_mul_mat(ctx0, model.layers[il].ffn_latent_up,
-+                    build_pad_quant_input(model.layers[il].ffn_latent_up, moe_out));
-         }
- 
-         ggml_tensor * ffn_shexp = build_ffn(inp_emb,
 diff --git a/tools/quantize/quantize.cpp b/tools/quantize/quantize.cpp
-index 38950036c..87cabad48 100644
+index 8d2c408a..d9e49d95 100644
 --- a/tools/quantize/quantize.cpp
 +++ b/tools/quantize/quantize.cpp
-@@ -122,7 +122,7 @@ static bool try_parse_ftype(const std::string & ftype_str_in, llama_ftype & ftyp
+@@ -125,7 +125,7 @@ static bool try_parse_ftype(const std::string & ftype_str_in, llama_ftype & ftyp
  static void usage(const char * executable) {
      printf("usage: %s [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--include-weights]\n", executable);
-     printf("       [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--tensor-type] [--tensor-type-file]\n");
--    printf("       [--prune-layers] [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size]\n");
-+    printf("       [--prune-layers] [--keep-split] [--override-kv] [--dry-run] [--pad-quant-force] [--max-buffer-size]\n");
-     printf("       model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
+     printf("       [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--tensor-type] [--tensor-type-file] [--prune-layers]\n");
+-    printf("       [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude]\n");
++    printf("       [--keep-split] [--override-kv] [--dry-run] [--pad-quant-force] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude]\n");
+     printf("       [--target-scoring] [--state-file] model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
      printf("  --allow-requantize\n");
      printf("                                      allow requantizing tensors that have already been quantized\n");
-@@ -162,6 +162,9 @@ static void usage(const char * executable) {
+@@ -165,6 +165,9 @@ static void usage(const char * executable) {
      printf("  --dry-run\n");
      printf("                                      calculate and show the final quantization size without performing quantization\n");
      printf("                                      example: llama-quantize --dry-run model-f32.gguf Q4_K\n");
@@ -529,7 +519,7 @@ index 38950036c..87cabad48 100644
      printf("  --max-buffer-size MiB\n");
      printf("                                      max amount of tensor rows kept in memory while quantizing one tensor (default: 8192)\n");
      printf("                                      lower it to quantize models with very large tensors on a machine with little RAM\n\n");
-@@ -446,6 +449,8 @@ int llama_quantize(int argc, char ** argv) {
+@@ -721,6 +724,8 @@ int llama_quantize(int argc, char ** argv) {
              }
          } else if (strcmp(argv[arg_idx], "--dry-run") == 0) {
              params.dry_run = true;
