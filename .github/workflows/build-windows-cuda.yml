@@ -22,6 +22,11 @@ jobs:
           git apply "$env:GITHUB_WORKSPACE\shimquant.patch"
           Write-Host "patch applied OK"
 
+      - name: Install CUDA Toolkit 12.4
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda-version: "12.4.0"
+
       - name: Show CUDA / MSVC versions
         shell: pwsh
         run: |
