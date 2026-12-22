@@ -35,7 +35,7 @@ jobs:
 
       - name: Configure (CUDA, Release)
         shell: pwsh
-        run: cmake -B llama-src/build -S llama-src -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B llama-src/build -S llama-src -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=86"
 
       - name: Build llama-server + llama-cli
         shell: pwsh
