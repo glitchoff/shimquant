@@ -1,0 +1,44 @@
+name: Build ShimQuant llama.cpp (Windows CUDA)
+
+on:
+  push:
+    paths:
+      - ".github/workflows/build-windows-cuda.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout shimquant (patch repo)
+        uses: actions/checkout@v4
+
+      - name: Clone llama.cpp at pinned commit
+        shell: pwsh
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp.git llama-src
+          cd llama-src
+          git checkout 1e74fb875eed5e6f99507beaf1b2b3912c804268
+          git apply "$env:GITHUB_WORKSPACE\shimquant.patch"
+          Write-Host "patch applied OK"
+
+      - name: Show CUDA / MSVC versions
+        shell: pwsh
+        run: |
+          nvcc --version
+          cmake --version
+
+      - name: Configure (CUDA, Release)
+        shell: pwsh
+        run: cmake -B llama-src/build -S llama-src -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build llama-server + llama-cli
+        shell: pwsh
+        run: cmake --build llama-src/build --config Release --target llama-server llama-cli -j
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shimquant-llama-windows-cuda
+          path: llama-src/build/bin/Release
+          if-no-files-found: error
